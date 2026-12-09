@@ -65,6 +65,20 @@ def _build_fail_callback_url(base_url: str) -> str:
     return f"{cleaned}/fail" if cleaned else ""
 
 
+def _classify_failure_code(exc: BaseException) -> str:
+    """Phân loại lỗi xử lý để Core Service và Mobile quyết định có giữ file retry hay không.
+
+    - POOR_SIGNAL: tín hiệu PPG nhiễu / không đạt cổng SQI (không retry, cần đo lại).
+    - INVALID_DATA: file CSV hỏng, sai định dạng hoặc vượt giới hạn (không retry).
+    - SYSTEM_ERROR: lỗi hạ tầng như S3/MinIO, mạng, timeout hoặc lỗi hệ thống (có thể retry).
+    """
+    if isinstance(exc, PoorSignalQualityError):
+        return "POOR_SIGNAL"
+    if isinstance(exc, (ValueError, UnicodeDecodeError)):
+        return "INVALID_DATA"
+    return "SYSTEM_ERROR"
+
+
 def _send_callback_with_retry(
     url: str,
     payload: dict,
@@ -115,7 +129,7 @@ class RabbitMQConsumer:
         self.channel = None
         self.queue = None
         self._is_running = False
-        max_workers = max(1, int(getattr(settings, "AI_MAX_WORKERS", 2) or 2))
+        max_workers = max(1, getattr(settings, "AI_MAX_WORKERS", 2) or 2)
         self._max_workers = max_workers
         self._executor: ThreadPoolExecutor | None = None
         self._http_client: httpx.Client | None = None
@@ -127,7 +141,7 @@ class RabbitMQConsumer:
 
     @property
     def is_connected(self) -> bool:
-        return bool(
+        return (
             self._is_running and self.connection is not None and not self.connection.is_closed
         )
 
@@ -346,13 +360,21 @@ class RabbitMQConsumer:
                 )
 
         except Exception as e:
+            failure_code = _classify_failure_code(e)
             logger.error(
-                f"[Record {record_id}] Failed during processing or callback: {str(e)}",
+                f"[Record {record_id}] Failed during processing or callback "
+                f"(failureCode={failure_code}): {str(e)}",
                 exc_info=True,
             )
             fail_url = _build_fail_callback_url(settings.CORE_CALLBACK_URL)
-            fail_payload = {"recordId": record_id, "errorReason": str(e)}
-            logger.info(f"[Record {record_id}] Sending fail callback to {fail_url}")
+            fail_payload = {
+                "recordId": record_id,
+                "errorReason": str(e),
+                "failureCode": failure_code,
+            }
+            logger.info(
+                f"[Record {record_id}] Sending fail callback ({failure_code}) to {fail_url}"
+            )
             if _send_callback_with_retry(
                 fail_url,
                 fail_payload,

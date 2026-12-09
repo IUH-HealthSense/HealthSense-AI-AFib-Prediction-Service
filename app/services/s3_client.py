@@ -23,6 +23,7 @@ class S3Client:
             connect_timeout=10,
             read_timeout=30,
             retries={"max_attempts": 3, "mode": "standard"},
+            s3={"addressing_style": "path"} if self.endpoint_url else None,
         )
 
         client_kwargs = {

@@ -8,8 +8,10 @@ from app.services import consumer as consumer_module
 from app.services.consumer import (
     RabbitMQConsumer,
     _build_fail_callback_url,
+    _classify_failure_code,
     _send_callback_with_retry,
 )
+from app.services.feature_engineering import PoorSignalQualityError
 
 
 class ServiceResilienceTests(unittest.IsolatedAsyncioTestCase):
@@ -143,6 +145,52 @@ class ServiceResilienceTests(unittest.IsolatedAsyncioTestCase):
         hrv = json.loads(payload["hrvFeaturesJson"])
         self.assertEqual(hrv["displayFeaturesSource"], "best_accepted_window")
         self.assertGreaterEqual(hrv["windowAnalysis"]["acceptedWindows"], 2)
+
+    def test_classify_failure_code_distinguishes_signal_data_and_system_errors(self):
+        self.assertEqual(
+            _classify_failure_code(PoorSignalQualityError("noisy signal")),
+            "POOR_SIGNAL",
+        )
+        self.assertEqual(_classify_failure_code(ValueError("missing IR column")), "INVALID_DATA")
+        self.assertEqual(
+            _classify_failure_code(UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte")),
+            "INVALID_DATA",
+        )
+        self.assertEqual(
+            _classify_failure_code(ConnectionError("Could not connect to the endpoint URL")),
+            "SYSTEM_ERROR",
+        )
+
+    def test_consumer_sends_system_error_failure_code_when_s3_download_fails(self):
+        captured_payloads = []
+
+        def fake_send(url, payload, record_id, status_or_label, http_client=None):
+            captured_payloads.append((url, payload, status_or_label))
+            return True
+
+        c = RabbitMQConsumer()
+        with (
+            patch.object(
+                consumer_module.s3_client,
+                "download_file_as_bytes",
+                side_effect=ConnectionError("Could not connect to the endpoint URL"),
+            ),
+            patch.object(consumer_module, "_send_callback_with_retry", side_effect=fake_send),
+            patch.object(
+                consumer_module.settings,
+                "CORE_CALLBACK_URL",
+                "https://core.example.com/api/health-records/ai-callback",
+            ),
+        ):
+            c._process_record_sync(99, "records/u/file.csv", 7)
+
+        self.assertEqual(len(captured_payloads), 1)
+        url, payload, status_or_label = captured_payloads[0]
+        self.assertTrue(url.endswith("/fail"))
+        self.assertEqual(status_or_label, "FAILED")
+        self.assertEqual(payload["recordId"], 99)
+        self.assertEqual(payload["failureCode"], "SYSTEM_ERROR")
+        self.assertIn("Could not connect to the endpoint URL", payload["errorReason"])
 
 
 if __name__ == "__main__":
