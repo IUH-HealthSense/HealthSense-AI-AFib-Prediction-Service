@@ -141,9 +141,7 @@ class RabbitMQConsumer:
 
     @property
     def is_connected(self) -> bool:
-        return (
-            self._is_running and self.connection is not None and not self.connection.is_closed
-        )
+        return self._is_running and self.connection is not None and not self.connection.is_closed
 
     def _get_http_client(self) -> httpx.Client:
         if self._http_client is None or self._http_client.is_closed:
